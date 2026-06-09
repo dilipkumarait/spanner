@@ -3,34 +3,30 @@
 =======================
 Dataproc Job 1 — Pub/Sub → Spanner Bronze
 
+FIXED: Uses Python Pub/Sub client directly (no Spark streaming connector needed).
+Spark readStream.format("pubsub") does not exist in open-source Spark 3.x.
+
 What it does:
-  Reads from Pub/Sub subscription using Spark Structured Streaming
-  For each micro-batch (foreachBatch):
-    - Parses message payload
-    - Writes raw JSON to Spanner consent_bronze table
-    - Stores event_id, received_at, source, division_code, payload JSON
+  Polls Pub/Sub subscription in a loop
+  For each batch of messages:
+    - Parses JSON payload
+    - Writes raw event to Spanner consent_bronze
+    - Acknowledges messages
+  Runs until Ctrl+C or --run_once flag
 
-Spanner Bronze schema:
-  event_id        STRING(36)   PK  — UUID from event
-  received_at     TIMESTAMP        — commit timestamp
-  source          STRING(50)       — SHOPIFY, BRAZE etc
-  division_code   INT64            — brand code
-  payload         JSON             — raw event as-is
-
-Key design:
-  No transformation — raw payload stored exactly as received
-  This is intentional to prove JSON storage + later extraction
+No JAR needed — uses google-cloud-pubsub + google-cloud-spanner Python SDKs
+both pre-installed on Dataproc 2.1 clusters.
 """
 import argparse
 import json
 import logging
+import signal
+import sys
 import time
+import uuid
 from datetime import datetime, timezone
 
-from pyspark.sql import SparkSession
-from pyspark.sql import functions as F
-from pyspark.sql import types as T
-from google.cloud import spanner
+from google.cloud import pubsub_v1, spanner
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,162 +34,153 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pubsub-to-bronze")
 
+running = True
 
-def get_spark(project: str, bucket: str) -> SparkSession:
-    return SparkSession.builder \
-        .appName("ELC-Spanner-PubSub-to-Bronze") \
-        .config("temporaryGcsBucket", bucket) \
-        .config("spark.sql.shuffle.partitions", "4") \
-        .config("spark.sql.adaptive.enabled", "false") \
-        .getOrCreate()
+def handle_stop(sig, frame):
+    global running
+    logger.info("Stop signal received — shutting down cleanly")
+    running = False
 
-
-def get_spanner_db(project: str, instance: str, database: str):
-    client = spanner.Client(project=project)
-    return client.instance(instance).database(database)
+signal.signal(signal.SIGINT,  handle_stop)
+signal.signal(signal.SIGTERM, handle_stop)
 
 
-def make_batch_handler(spanner_db, subscription: str):
+def get_spanner_db(project, instance, database):
+    return spanner.Client(project=project) \
+                  .instance(instance) \
+                  .database(database)
 
-    def write_to_bronze(batch_df, batch_id: int):
+
+def process_batch(messages, spanner_db, batch_id):
+    """Parse messages and write to Spanner Bronze."""
+    writes = []
+    ack_ids = []
+
+    for msg in messages:
         try:
-            count = batch_df.count()
-            logger.info(
-                f"[Batch {batch_id}] Messages received: {count}"
+            payload_str = msg.message.data.decode("utf-8")
+            payload     = json.loads(payload_str)
+
+            event_id      = payload.get("event_id", str(uuid.uuid4()))
+            division_code = int(
+                payload.get("metadata", {}).get("division_code", 26)
             )
-            if count == 0:
-                return
+            source = payload.get("metadata", {}).get("source", "SHOPIFY")
 
-            # Collect rows to driver
-            # Note: batch sizes are small (Pub/Sub micro-batch)
-            rows = batch_df.select(
-                "data", "messageId", "publishTime", "attributes"
-            ).collect()
-
-            writes = []
-            errors = 0
-
-            for row in rows:
-                try:
-                    # Parse JSON payload
-                    payload_str = row.data.decode("utf-8") \
-                        if isinstance(row.data, bytes) \
-                        else row.data
-
-                    payload = json.loads(payload_str)
-
-                    event_id      = payload.get(
-                        "event_id", str(row.messageId)
-                    )
-                    division_code = int(
-                        payload.get("metadata", {})
-                               .get("division_code", 26)
-                    )
-                    source = payload.get(
-                        "metadata", {}
-                    ).get("source", "SHOPIFY")
-
-                    writes.append((
-                        event_id,
-                        spanner.COMMIT_TIMESTAMP,  # auto timestamp
-                        source,
-                        division_code,
-                        json.dumps(payload),        # raw JSON stored
-                    ))
-
-                except Exception as row_err:
-                    errors += 1
-                    logger.error(
-                        f"[Batch {batch_id}] "
-                        f"Row parse error: {row_err}"
-                    )
-
-            if writes:
-                with spanner_db.batch() as batch:
-                    batch.insert_or_update(
-                        table="consent_bronze",
-                        columns=[
-                            "event_id",
-                            "received_at",
-                            "source",
-                            "division_code",
-                            "payload",
-                        ],
-                        values=writes
-                    )
-                logger.info(
-                    f"[Batch {batch_id}] "
-                    f"Written {len(writes)} rows → "
-                    f"Spanner consent_bronze ✅"
-                    f" | Errors: {errors}"
-                )
-            else:
-                logger.warning(
-                    f"[Batch {batch_id}] No valid rows to write"
-                )
+            writes.append((
+                event_id,
+                spanner.COMMIT_TIMESTAMP,
+                source,
+                division_code,
+                json.dumps(payload),
+            ))
+            ack_ids.append(msg.ack_id)
 
         except Exception as e:
-            logger.error(
-                f"[Batch {batch_id}] Fatal: {e}",
-                exc_info=True
-            )
-            raise
+            logger.error(f"[Batch {batch_id}] Parse error: {e}")
+            ack_ids.append(msg.ack_id)  # ack bad messages to avoid redelivery
 
-    return write_to_bronze
+    if writes:
+        with spanner_db.batch() as batch:
+            batch.insert_or_update(
+                table="consent_bronze",
+                columns=[
+                    "event_id",
+                    "received_at",
+                    "source",
+                    "division_code",
+                    "payload",
+                ],
+                values=writes
+            )
+        logger.info(
+            f"[Batch {batch_id}] "
+            f"Written {len(writes)} rows → Spanner consent_bronze ✅"
+        )
+
+    return ack_ids
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Pub/Sub → Spanner Bronze (Dataproc)"
+        description="Pub/Sub → Spanner Bronze"
     )
-    parser.add_argument("--project",          required=True)
-    parser.add_argument("--bucket",           required=True)
-    parser.add_argument("--subscription",
-                        default="elc-cdp-consent-sub")
-    parser.add_argument("--spanner_instance",
-                        default="elc-cdp-spanner")
-    parser.add_argument("--spanner_db",
-                        default="consent-db")
-    parser.add_argument("--checkpoint_path",
-                        default="gs://elc-spanner-poc/checkpoints/pubsub_to_bronze")
-    parser.add_argument("--trigger_seconds",  type=int, default=10)
+    parser.add_argument("--project",           required=True)
+    parser.add_argument("--bucket",            default="elc-spanner-poc")
+    parser.add_argument("--subscription",      default="elc-cdp-consent-sub")
+    parser.add_argument("--spanner_instance",  default="elc-cdp-spanner")
+    parser.add_argument("--spanner_db",        default="consent-db")
+    parser.add_argument("--checkpoint_path",   default="gs://elc-spanner-poc/checkpoints/pubsub_to_bronze")
+    parser.add_argument("--trigger_seconds",   type=int, default=10)
+    parser.add_argument("--max_messages",      type=int, default=50)
+    parser.add_argument("--run_once",          action="store_true")
     args = parser.parse_args()
 
-    spark  = get_spark(args.project, args.bucket)
-    db     = get_spanner_db(
+    subscriber = pubsub_v1.SubscriberClient()
+    sub_path   = subscriber.subscription_path(
+        args.project, args.subscription
+    )
+    db = get_spanner_db(
         args.project, args.spanner_instance, args.spanner_db
     )
 
-    # Full subscription path
-    subscription_path = (
-        f"projects/{args.project}"
-        f"/subscriptions/{args.subscription}"
-    )
-
-    logger.info(f"Reading from: {subscription_path}")
+    logger.info(f"Reading from: {sub_path}")
     logger.info(
         f"Writing to: Spanner "
         f"{args.spanner_instance}/{args.spanner_db}/consent_bronze"
     )
+    logger.info(
+        f"Poll interval: {args.trigger_seconds}s | "
+        f"Max messages per batch: {args.max_messages}"
+    )
 
-    # Read from Pub/Sub as stream
-    df = spark.readStream \
-        .format("pubsub") \
-        .option("pubsub.project",      args.project) \
-        .option("pubsub.subscription", args.subscription) \
-        .load()
+    batch_id    = 0
+    total_wrote = 0
 
-    query = df.writeStream \
-        .outputMode("append") \
-        .option("checkpointLocation", args.checkpoint_path) \
-        .trigger(processingTime=f"{args.trigger_seconds} seconds") \
-        .foreachBatch(
-            make_batch_handler(db, subscription_path)
-        ) \
-        .start()
+    while running:
+        batch_id += 1
 
-    logger.info("✅ Pub/Sub → Bronze streaming started")
-    query.awaitTermination()
+        try:
+            response = subscriber.pull(
+                request={
+                    "subscription": sub_path,
+                    "max_messages": args.max_messages,
+                }
+            )
+            messages = response.received_messages
+
+            if messages:
+                ack_ids = process_batch(messages, db, batch_id)
+                total_wrote += len(messages)
+
+                # Acknowledge processed messages
+                subscriber.acknowledge(
+                    request={
+                        "subscription": sub_path,
+                        "ack_ids": ack_ids,
+                    }
+                )
+                logger.info(
+                    f"[Batch {batch_id}] "
+                    f"Acknowledged {len(ack_ids)} messages | "
+                    f"Total so far: {total_wrote}"
+                )
+            else:
+                logger.info(
+                    f"[Batch {batch_id}] "
+                    f"No messages — sleeping {args.trigger_seconds}s"
+                )
+
+        except Exception as e:
+            logger.error(f"[Batch {batch_id}] Error: {e}", exc_info=True)
+
+        if args.run_once:
+            logger.info(f"--run_once: done. Total wrote: {total_wrote}")
+            break
+
+        time.sleep(args.trigger_seconds)
+
+    logger.info(f"✅ Pub/Sub → Bronze complete. Total: {total_wrote} rows")
 
 
 if __name__ == "__main__":
